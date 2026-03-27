@@ -1,11 +1,11 @@
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
-/// 搜索结果模型。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SearchResult {
     pub path: String,
+    pub drive: String,
     pub file_name: String,
     pub extension: Option<String>,
     pub size: u64,
@@ -15,17 +15,25 @@ pub struct SearchResult {
     pub score: i64,
 }
 
-/// 搜索请求模型。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SearchRequest {
     pub query: String,
     pub extension: Option<String>,
     pub root_path: Option<String>,
+    pub drive: Option<String>,
+    pub directory_scope: Option<String>,
     pub limit: Option<u32>,
+    pub offset: Option<u32>,
 }
 
-/// 索引状态模型。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SearchResponse {
+    pub items: Vec<SearchResult>,
+    pub has_more: bool,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct IndexStatus {
@@ -38,19 +46,19 @@ pub struct IndexStatus {
     pub last_error: Option<String>,
 }
 
-/// 设置页快照模型。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SettingsSnapshot {
     pub roots: Vec<String>,
     pub excludes: Vec<String>,
+    pub indexed_drives: Vec<String>,
     pub status: IndexStatus,
 }
 
-/// 索引写入模型。
 #[derive(Debug, Clone)]
 pub struct IndexEntry {
     pub path: String,
+    pub drive: String,
     pub root_path: String,
     pub file_name: String,
     pub file_name_normalized: String,

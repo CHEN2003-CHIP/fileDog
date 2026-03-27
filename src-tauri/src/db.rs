@@ -1,3 +1,4 @@
+use std::collections::{BTreeSet, HashMap};
 use std::path::PathBuf;
 
 use anyhow::{Context, Result};
@@ -5,15 +6,37 @@ use chrono::{DateTime, Utc};
 use rusqlite::{params, Connection, OptionalExtension};
 
 use crate::{
-    models::{IndexEntry, IndexStatus, SearchRequest, SearchResult, SettingsSnapshot},
-    search::{normalize_query, score_match},
+    models::{IndexEntry, IndexStatus, SearchRequest, SearchResponse, SearchResult, SettingsSnapshot},
+    search::{
+        fuzzy_pattern, normalize_query, prefix_pattern, score_match, should_enable_fuzzy,
+        should_enable_substring, substring_pattern,
+    },
 };
 
 pub const DEFAULT_EXCLUDES: [&str; 5] = ["node_modules", ".git", "dist", "target", ".runtime"];
+const DEFAULT_PAGE_SIZE: u32 = 50;
+const MAX_PAGE_SIZE: u32 = 100;
+const PREFIX_CANDIDATE_LIMIT: i64 = 300;
+const SUBSTRING_CANDIDATE_LIMIT: i64 = 700;
+const FUZZY_CANDIDATE_LIMIT: i64 = 700;
 
 #[derive(Clone)]
 pub struct Database {
     path: PathBuf,
+}
+
+#[derive(Debug)]
+struct SearchCandidate {
+    path: String,
+    drive: String,
+    root_path: String,
+    file_name: String,
+    file_name_normalized: String,
+    extension: Option<String>,
+    size: u64,
+    modified_at: DateTime<Utc>,
+    modified_ts: i64,
+    is_dir: bool,
 }
 
 impl Database {
@@ -35,6 +58,7 @@ impl Database {
             r#"
             CREATE TABLE IF NOT EXISTS files (
               path TEXT PRIMARY KEY,
+              drive TEXT NOT NULL DEFAULT '',
               root_path TEXT NOT NULL,
               file_name TEXT NOT NULL,
               file_name_normalized TEXT NOT NULL,
@@ -45,10 +69,6 @@ impl Database {
               is_dir INTEGER NOT NULL,
               indexed_at TEXT NOT NULL
             );
-
-            CREATE INDEX IF NOT EXISTS idx_files_root_path ON files(root_path);
-            CREATE INDEX IF NOT EXISTS idx_files_file_name_normalized ON files(file_name_normalized);
-            CREATE INDEX IF NOT EXISTS idx_files_extension ON files(extension);
 
             CREATE TABLE IF NOT EXISTS index_roots (
               path TEXT PRIMARY KEY,
@@ -66,6 +86,17 @@ impl Database {
             );
             "#,
         )?;
+        Self::ensure_drive_column(&connection)?;
+        connection.execute_batch(
+            r#"
+            CREATE INDEX IF NOT EXISTS idx_files_root_path ON files(root_path);
+            CREATE INDEX IF NOT EXISTS idx_files_file_name_normalized ON files(file_name_normalized);
+            CREATE INDEX IF NOT EXISTS idx_files_extension ON files(extension);
+            CREATE INDEX IF NOT EXISTS idx_files_drive_name ON files(drive, file_name_normalized);
+            CREATE INDEX IF NOT EXISTS idx_files_drive_extension ON files(drive, extension);
+            CREATE INDEX IF NOT EXISTS idx_files_path ON files(path);
+            "#,
+        )?;
         Ok(())
     }
 
@@ -73,6 +104,7 @@ impl Database {
         Ok(SettingsSnapshot {
             roots: self.list_roots()?,
             excludes: self.list_excludes()?,
+            indexed_drives: self.list_indexed_drives()?,
             status: self.get_status(is_indexing)?,
         })
     }
@@ -84,6 +116,15 @@ impl Database {
             .query_map([], |row| row.get::<_, String>(0))?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         Ok(roots)
+    }
+
+    pub fn list_indexed_drives(&self) -> Result<Vec<String>> {
+        let roots = self.list_roots()?;
+        let mut drives = BTreeSet::new();
+        for root in roots {
+            drives.insert(extract_drive(&root));
+        }
+        Ok(drives.into_iter().collect())
     }
 
     pub fn add_root(&self, path: &str) -> Result<()> {
@@ -108,8 +149,7 @@ impl Database {
 
     pub fn list_excludes(&self) -> Result<Vec<String>> {
         let connection = self.connect()?;
-        let mut statement =
-            connection.prepare("SELECT path FROM exclude_rules ORDER BY path ASC")?;
+        let mut statement = connection.prepare("SELECT path FROM exclude_rules ORDER BY path ASC")?;
         let excludes = statement
             .query_map([], |row| row.get::<_, String>(0))?
             .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -161,9 +201,10 @@ impl Database {
         let mut statement = connection.prepare(
             r#"
             INSERT INTO files (
-              path, root_path, file_name, file_name_normalized, extension, size, modified_at, modified_ts, is_dir, indexed_at
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+              path, drive, root_path, file_name, file_name_normalized, extension, size, modified_at, modified_ts, is_dir, indexed_at
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
             ON CONFLICT(path) DO UPDATE SET
+              drive = excluded.drive,
               root_path = excluded.root_path,
               file_name = excluded.file_name,
               file_name_normalized = excluded.file_name_normalized,
@@ -179,6 +220,7 @@ impl Database {
         for entry in entries {
             statement.execute(params![
                 entry.path,
+                entry.drive,
                 entry.root_path,
                 entry.file_name,
                 entry.file_name_normalized,
@@ -203,92 +245,143 @@ impl Database {
         Ok(())
     }
 
-    pub fn search(&self, request: &SearchRequest) -> Result<Vec<SearchResult>> {
+    pub fn search(&self, request: &SearchRequest) -> Result<SearchResponse> {
         let query = normalize_query(&request.query);
-        let limit = i64::from(request.limit.unwrap_or(200).clamp(1, 500));
+        if query.is_empty() {
+            return Ok(SearchResponse {
+                items: Vec::new(),
+                has_more: false,
+            });
+        }
 
-        let connection = self.connect()?;
-        let mut statement = connection.prepare(
-            r#"
-            SELECT path, root_path, file_name, file_name_normalized, extension, size, modified_at, modified_ts, is_dir
-            FROM files
-            WHERE (?1 = '' OR file_name_normalized LIKE ?2)
-              AND (?3 IS NULL OR extension = ?3)
-              AND (?4 IS NULL OR root_path = ?4)
-            LIMIT ?5
-            "#,
-        )?;
-
-        let pattern = if query.is_empty() {
-            "%".to_string()
+        let page_limit = request.limit.unwrap_or(DEFAULT_PAGE_SIZE).clamp(1, MAX_PAGE_SIZE) as usize;
+        let offset = request.offset.unwrap_or(0) as usize;
+        let directory_scope = request.directory_scope.as_deref().filter(|value| !value.is_empty());
+        let drive = if directory_scope.is_some() {
+            None
         } else {
-            let escaped = query.replace('%', "\\%").replace('_', "\\_");
-            format!("%{escaped}%")
+            request.drive.as_deref().filter(|value| !value.is_empty())
         };
 
-        let rows = statement.query_map(
-            params![
-                query,
-                pattern,
-                request.extension,
-                request.root_path,
-                limit * 5
-            ],
-            |row| {
-                let modified_at_text: String = row.get(6)?;
-                let modified_at = DateTime::parse_from_rfc3339(&modified_at_text)
-                    .map(|value| value.with_timezone(&Utc))
-                    .unwrap_or_else(|_| Utc::now());
+        let connection = self.connect()?;
+        let mut merged = HashMap::<String, SearchResult>::new();
 
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, String>(1)?,
-                    row.get::<_, String>(2)?,
-                    row.get::<_, String>(3)?,
-                    row.get::<_, Option<String>>(4)?,
-                    row.get::<_, i64>(5)? as u64,
-                    modified_at,
-                    row.get::<_, i64>(7)?,
-                    row.get::<_, i64>(8)? == 1,
-                ))
-            },
-        )?;
-
-        let mut results = Vec::new();
-        for row in rows {
-            let (
-                path,
-                root_path,
-                file_name,
-                normalized_name,
-                extension,
-                size,
-                modified_at,
-                modified_ts,
-                is_dir,
-            ) = row?;
-            if let Some(score) = score_match(&file_name, &normalized_name, &query, modified_ts) {
-                results.push(SearchResult {
-                    path,
-                    root_path,
-                    file_name,
-                    extension,
-                    size,
-                    modified_at,
-                    is_dir,
-                    score,
-                });
+        for candidate in self.query_candidates(
+            &connection,
+            request,
+            drive,
+            directory_scope,
+            &prefix_pattern(&query),
+            PREFIX_CANDIDATE_LIMIT,
+        )? {
+            if let Some(score) = score_match(&candidate.file_name, &candidate.file_name_normalized, &query, candidate.modified_ts) {
+                merge_result(&mut merged, candidate, score);
             }
         }
 
+        if should_enable_substring(&query) {
+            for candidate in self.query_candidates(
+                &connection,
+                request,
+                drive,
+                directory_scope,
+                &substring_pattern(&query),
+                SUBSTRING_CANDIDATE_LIMIT,
+            )? {
+                if let Some(score) = score_match(&candidate.file_name, &candidate.file_name_normalized, &query, candidate.modified_ts) {
+                    merge_result(&mut merged, candidate, score);
+                }
+            }
+        }
+
+        if should_enable_fuzzy(&query) {
+            if let Some(pattern) = fuzzy_pattern(&query) {
+                for candidate in self.query_candidates(
+                    &connection,
+                    request,
+                    drive,
+                    directory_scope,
+                    &pattern,
+                    FUZZY_CANDIDATE_LIMIT,
+                )? {
+                    if let Some(score) = score_match(&candidate.file_name, &candidate.file_name_normalized, &query, candidate.modified_ts) {
+                        merge_result(&mut merged, candidate, score);
+                    }
+                }
+            }
+        }
+
+        let mut results = merged.into_values().collect::<Vec<_>>();
         results.sort_by(|left, right| {
             right
                 .score
                 .cmp(&left.score)
+                .then_with(|| left.file_name.cmp(&right.file_name))
                 .then_with(|| left.path.cmp(&right.path))
         });
-        results.truncate(limit as usize);
-        Ok(results)
+
+        let has_more = results.len() > offset + page_limit;
+        let items = results.into_iter().skip(offset).take(page_limit).collect();
+
+        Ok(SearchResponse { items, has_more })
+    }
+
+    fn query_candidates(
+        &self,
+        connection: &Connection,
+        request: &SearchRequest,
+        drive: Option<&str>,
+        directory_scope: Option<&str>,
+        pattern: &str,
+        limit: i64,
+    ) -> Result<Vec<SearchCandidate>> {
+        let scope_pattern = directory_scope.map(directory_scope_pattern);
+        let mut statement = connection.prepare(
+            r#"
+            SELECT path, drive, root_path, file_name, file_name_normalized, extension, size, modified_at, modified_ts, is_dir
+            FROM files
+            WHERE (?1 IS NULL OR drive = ?1)
+              AND (?2 IS NULL OR extension = ?2)
+              AND (?3 IS NULL OR root_path = ?3)
+              AND (?4 IS NULL OR path = ?4 OR path LIKE ?5)
+              AND file_name_normalized LIKE ?6 ESCAPE '\'
+            ORDER BY modified_ts DESC
+            LIMIT ?7
+            "#,
+        )?;
+
+        let rows = statement.query_map(
+            params![
+                drive,
+                request.extension.as_deref(),
+                request.root_path.as_deref(),
+                directory_scope,
+                scope_pattern.as_deref(),
+                pattern,
+                limit
+            ],
+            |row| {
+                let modified_at_text: String = row.get(7)?;
+                let modified_at = DateTime::parse_from_rfc3339(&modified_at_text)
+                    .map(|value| value.with_timezone(&Utc))
+                    .unwrap_or_else(|_| Utc::now());
+
+                Ok(SearchCandidate {
+                    path: row.get(0)?,
+                    drive: row.get(1)?,
+                    root_path: row.get(2)?,
+                    file_name: row.get(3)?,
+                    file_name_normalized: row.get(4)?,
+                    extension: row.get(5)?,
+                    size: row.get::<_, i64>(6)? as u64,
+                    modified_at,
+                    modified_ts: row.get(8)?,
+                    is_dir: row.get::<_, i64>(9)? == 1,
+                })
+            },
+        )?;
+
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
     }
 
     pub fn clear_files(&self) -> Result<()> {
@@ -300,21 +393,10 @@ impl Database {
 
     pub fn get_status(&self, is_indexing: bool) -> Result<IndexStatus> {
         let connection = self.connect()?;
-        let total_files =
-            connection.query_row("SELECT COUNT(*) FROM files WHERE is_dir = 0", [], |row| {
-                row.get::<_, i64>(0)
-            })?;
-        let total_dirs =
-            connection.query_row("SELECT COUNT(*) FROM files WHERE is_dir = 1", [], |row| {
-                row.get::<_, i64>(0)
-            })?;
-        let roots_count = connection.query_row("SELECT COUNT(*) FROM index_roots", [], |row| {
-            row.get::<_, i64>(0)
-        })?;
-        let excludes_count =
-            connection.query_row("SELECT COUNT(*) FROM exclude_rules", [], |row| {
-                row.get::<_, i64>(0)
-            })?;
+        let total_files = connection.query_row("SELECT COUNT(*) FROM files WHERE is_dir = 0", [], |row| row.get::<_, i64>(0))?;
+        let total_dirs = connection.query_row("SELECT COUNT(*) FROM files WHERE is_dir = 1", [], |row| row.get::<_, i64>(0))?;
+        let roots_count = connection.query_row("SELECT COUNT(*) FROM index_roots", [], |row| row.get::<_, i64>(0))?;
+        let excludes_count = connection.query_row("SELECT COUNT(*) FROM exclude_rules", [], |row| row.get::<_, i64>(0))?;
         let last_indexed_at = connection
             .query_row(
                 "SELECT value FROM app_settings WHERE key = 'last_indexed_at'",
@@ -368,4 +450,57 @@ impl Database {
         )?;
         Ok(())
     }
+
+    fn ensure_drive_column(connection: &Connection) -> Result<()> {
+        let mut statement = connection.prepare("PRAGMA table_info(files)")?;
+        let columns = statement
+            .query_map([], |row| row.get::<_, String>(1))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+
+        if !columns.iter().any(|column| column == "drive") {
+            connection.execute("ALTER TABLE files ADD COLUMN drive TEXT NOT NULL DEFAULT ''", [])?;
+        }
+
+        connection.execute(
+            "UPDATE files SET drive = substr(path, 1, 2) WHERE drive = '' AND instr(path, ':/') = 2",
+            [],
+        )?;
+        connection.execute("UPDATE files SET drive = '/' WHERE drive = ''", [])?;
+        Ok(())
+    }
+}
+
+fn merge_result(results: &mut HashMap<String, SearchResult>, candidate: SearchCandidate, score: i64) {
+    let entry = SearchResult {
+        path: candidate.path.clone(),
+        drive: candidate.drive,
+        file_name: candidate.file_name,
+        extension: candidate.extension,
+        size: candidate.size,
+        modified_at: candidate.modified_at,
+        is_dir: candidate.is_dir,
+        root_path: candidate.root_path,
+        score,
+    };
+
+    match results.get(&candidate.path) {
+        Some(existing) if existing.score >= entry.score => {}
+        _ => {
+            results.insert(candidate.path, entry);
+        }
+    }
+}
+
+fn extract_drive(path: &str) -> String {
+    if path.len() >= 2 && path.as_bytes()[1] == b':' {
+        return path[..2].to_string();
+    }
+    "/".to_string()
+}
+
+fn directory_scope_pattern(scope: &str) -> String {
+    if scope.ends_with('/') {
+        return format!("{scope}%");
+    }
+    format!("{scope}/%")
 }

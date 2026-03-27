@@ -780,6 +780,7 @@ dependencies = [
  "tracing-appender",
  "tracing-subscriber",
  "walkdir",
+ "winreg",
 ]
 
 [[package]]

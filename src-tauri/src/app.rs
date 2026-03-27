@@ -1,9 +1,11 @@
 use std::{
     env, fs,
+    io::{Read, Write},
+    net::{TcpListener, TcpStream},
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicBool, AtomicU64, Ordering},
-        Arc,
+        Arc, Mutex,
     },
     thread,
     time::Duration,
@@ -12,27 +14,33 @@ use std::{
 use anyhow::{anyhow, Result};
 use chrono::{DateTime, Utc};
 use serde::Deserialize;
-use tauri::{AppHandle, Emitter, State};
+use tauri::{AppHandle, Emitter, Manager, State};
 use tracing::{error, info};
 use walkdir::WalkDir;
 
 use crate::{
     db::{Database, DEFAULT_EXCLUDES},
-    models::{IndexEntry, IndexStatus, SearchRequest, SearchResult, SettingsSnapshot},
+    models::{IndexEntry, IndexStatus, SearchRequest, SearchResponse, SettingsSnapshot},
     watcher::spawn_watchers,
 };
 
 const INDEX_UPDATED_EVENT: &str = "index-updated";
+const DIRECTORY_SCOPE_EVENT: &str = "directory-scope-requested";
+const DIRECTORY_SCOPE_ERROR_EVENT: &str = "directory-scope-error";
 const INDEX_BATCH_SIZE: usize = 2_000;
 const INDEX_PAUSE_EVERY: usize = 4_000;
 const INDEX_PAUSE_MS: u64 = 4;
+const SINGLE_INSTANCE_ADDR: &str = "127.0.0.1:43145";
+const DIRECTORY_SCOPE_ARG: &str = "--directory-scope";
 
 #[derive(Clone)]
 pub struct AppHandleState {
     pub db: Database,
     indexing: Arc<AtomicBool>,
+    directory_indexing: Arc<AtomicBool>,
     pending_reindex: Arc<AtomicBool>,
     watch_generation: Arc<AtomicU64>,
+    pending_directory_scope: Arc<Mutex<Option<String>>>,
 }
 
 impl AppHandleState {
@@ -41,7 +49,7 @@ impl AppHandleState {
         Ok(root.join(".runtime").join("filedog"))
     }
 
-    fn new() -> Result<Self> {
+    fn new(initial_directory_scope: Option<String>) -> Result<Self> {
         let data_dir = Self::project_data_dir()?;
         fs::create_dir_all(&data_dir)?;
         fs::create_dir_all(data_dir.join("logs"))?;
@@ -50,8 +58,10 @@ impl AppHandleState {
         Ok(Self {
             db: database,
             indexing: Arc::new(AtomicBool::new(false)),
+            directory_indexing: Arc::new(AtomicBool::new(false)),
             pending_reindex: Arc::new(AtomicBool::new(false)),
             watch_generation: Arc::new(AtomicU64::new(0)),
+            pending_directory_scope: Arc::new(Mutex::new(initial_directory_scope)),
         })
     }
 
@@ -59,8 +69,12 @@ impl AppHandleState {
         self.indexing.store(value, Ordering::SeqCst);
     }
 
+    fn set_directory_indexing(&self, value: bool) {
+        self.directory_indexing.store(value, Ordering::SeqCst);
+    }
+
     fn is_indexing(&self) -> bool {
-        self.indexing.load(Ordering::SeqCst)
+        self.indexing.load(Ordering::SeqCst) || self.directory_indexing.load(Ordering::SeqCst)
     }
 
     pub fn advance_watch_generation(&self) -> u64 {
@@ -99,9 +113,7 @@ impl AppHandleState {
             return Ok(());
         }
 
-        let root = roots
-            .into_iter()
-            .find(|candidate| is_under(&normalized, candidate));
+        let root = roots.into_iter().find(|candidate| is_under(&normalized, candidate));
         if let Some(root_path) = root {
             if !path.exists() {
                 self.db.remove_path(&normalized)?;
@@ -158,7 +170,7 @@ impl AppHandleState {
     }
 
     fn request_reindex(&self, app: AppHandle) {
-        if self.is_indexing() {
+        if self.indexing.load(Ordering::SeqCst) {
             self.pending_reindex.store(true, Ordering::SeqCst);
             return;
         }
@@ -189,6 +201,58 @@ impl AppHandleState {
             let _ = app.emit(INDEX_UPDATED_EVENT, ());
         });
     }
+
+    fn validate_directory_scope(&self, path: &str) -> Result<String> {
+        let candidate = PathBuf::from(path);
+        if !candidate.exists() {
+            return Err(anyhow!("directory does not exist: {path}"));
+        }
+        if !candidate.is_dir() {
+            return Err(anyhow!("path is not a directory: {path}"));
+        }
+
+        let canonical = candidate.canonicalize().unwrap_or(candidate);
+        Ok(normalize_directory_scope(&canonical))
+    }
+
+    fn replace_pending_directory_scope(&self, path: Option<String>) {
+        if let Ok(mut pending) = self.pending_directory_scope.lock() {
+            *pending = path;
+        }
+    }
+
+    fn take_pending_directory_scope(&self) -> Option<String> {
+        self.pending_directory_scope.lock().ok().and_then(|mut pending| pending.take())
+    }
+
+    fn request_directory_index(&self, directory_scope: String, app: AppHandle) {
+        let worker_state = self.clone();
+        thread::spawn(move || {
+            worker_state.set_directory_indexing(true);
+            let _ = app.emit(INDEX_UPDATED_EVENT, ());
+            let result = (|| -> Result<()> {
+                let excludes = worker_state.effective_excludes()?;
+                let path = PathBuf::from(&directory_scope);
+                if !path.exists() {
+                    return Err(anyhow!("directory does not exist: {directory_scope}"));
+                }
+                worker_state.db.remove_path(&directory_scope)?;
+                let entries = scan_dir_entries(&path, &directory_scope, &excludes)?;
+                worker_state.db.upsert_entries(&entries)?;
+                info!(directory_scope, count = entries.len(), "indexed directory scope");
+                Ok(())
+            })();
+
+            worker_state.set_directory_indexing(false);
+            let _ = app.emit(INDEX_UPDATED_EVENT, ());
+
+            if let Err(error) = result {
+                error!(?error, "directory indexing failed");
+                let _ = worker_state.db.set_last_error(Some(error.to_string()));
+                let _ = app.emit(DIRECTORY_SCOPE_ERROR_EVENT, error.to_string());
+            }
+        });
+    }
 }
 
 pub struct SharedState {
@@ -196,9 +260,9 @@ pub struct SharedState {
 }
 
 impl SharedState {
-    fn new() -> Result<Self> {
+    fn new(initial_directory_scope: Option<String>) -> Result<Self> {
         Ok(Self {
-            inner: AppHandleState::new()?,
+            inner: AppHandleState::new(initial_directory_scope)?,
         })
     }
 }
@@ -209,7 +273,10 @@ struct SearchCommandRequest {
     query: String,
     extension: Option<String>,
     root_path: Option<String>,
+    drive: Option<String>,
+    directory_scope: Option<String>,
     limit: Option<u32>,
+    offset: Option<u32>,
 }
 
 #[tauri::command]
@@ -223,38 +290,28 @@ fn load_settings(state: State<'_, SharedState>) -> Result<SettingsSnapshot, Stri
 
 #[tauri::command]
 fn get_status(state: State<'_, SharedState>) -> Result<IndexStatus, String> {
-    state
-        .inner
-        .db
-        .get_status(state.inner.is_indexing())
-        .map_err(to_string)
+    state.inner.db.get_status(state.inner.is_indexing()).map_err(to_string)
 }
 
 #[tauri::command]
-fn search_files(
-    payload: SearchCommandRequest,
-    state: State<'_, SharedState>,
-) -> Result<Vec<SearchResult>, String> {
+fn search_files(payload: SearchCommandRequest, state: State<'_, SharedState>) -> Result<SearchResponse, String> {
     state
         .inner
         .db
         .search(&SearchRequest {
             query: payload.query,
-            extension: payload
-                .extension
-                .map(|value| value.trim_start_matches('.').to_lowercase()),
+            extension: payload.extension.map(|value| value.trim_start_matches('.').to_lowercase()),
             root_path: payload.root_path,
+            drive: payload.drive,
+            directory_scope: payload.directory_scope,
             limit: payload.limit,
+            offset: payload.offset,
         })
         .map_err(to_string)
 }
 
 #[tauri::command]
-fn add_index_root(
-    path: String,
-    state: State<'_, SharedState>,
-    app: AppHandle,
-) -> Result<(), String> {
+fn add_index_root(path: String, state: State<'_, SharedState>, app: AppHandle) -> Result<(), String> {
     let normalized = normalize_path(Path::new(&path));
     state.inner.db.add_root(&normalized).map_err(to_string)?;
     spawn_watchers(state.inner.clone(), app.clone()).map_err(to_string)?;
@@ -264,11 +321,7 @@ fn add_index_root(
 }
 
 #[tauri::command]
-fn remove_index_root(
-    path: String,
-    state: State<'_, SharedState>,
-    app: AppHandle,
-) -> Result<(), String> {
+fn remove_index_root(path: String, state: State<'_, SharedState>, app: AppHandle) -> Result<(), String> {
     let normalized = normalize_path(Path::new(&path));
     state.inner.db.remove_root(&normalized).map_err(to_string)?;
     spawn_watchers(state.inner.clone(), app.clone()).map_err(to_string)?;
@@ -278,17 +331,9 @@ fn remove_index_root(
 }
 
 #[tauri::command]
-fn add_exclude_rule(
-    path: String,
-    state: State<'_, SharedState>,
-    app: AppHandle,
-) -> Result<(), String> {
+fn add_exclude_rule(path: String, state: State<'_, SharedState>, app: AppHandle) -> Result<(), String> {
     let normalized = normalize_path(Path::new(&path));
-    state
-        .inner
-        .db
-        .add_exclude_rule(&normalized)
-        .map_err(to_string)?;
+    state.inner.db.add_exclude_rule(&normalized).map_err(to_string)?;
     spawn_watchers(state.inner.clone(), app.clone()).map_err(to_string)?;
     state.inner.request_reindex(app.clone());
     let _ = app.emit(INDEX_UPDATED_EVENT, ());
@@ -296,17 +341,9 @@ fn add_exclude_rule(
 }
 
 #[tauri::command]
-fn remove_exclude_rule(
-    path: String,
-    state: State<'_, SharedState>,
-    app: AppHandle,
-) -> Result<(), String> {
+fn remove_exclude_rule(path: String, state: State<'_, SharedState>, app: AppHandle) -> Result<(), String> {
     let normalized = normalize_path(Path::new(&path));
-    state
-        .inner
-        .db
-        .remove_exclude_rule(&normalized)
-        .map_err(to_string)?;
+    state.inner.db.remove_exclude_rule(&normalized).map_err(to_string)?;
     spawn_watchers(state.inner.clone(), app.clone()).map_err(to_string)?;
     state.inner.request_reindex(app.clone());
     let _ = app.emit(INDEX_UPDATED_EVENT, ());
@@ -334,43 +371,76 @@ fn open_file(path: String) -> Result<(), String> {
 
 #[tauri::command]
 fn open_parent(path: String) -> Result<(), String> {
-    let parent = Path::new(&path)
-        .parent()
-        .map(Path::to_path_buf)
-        .unwrap_or_else(|| PathBuf::from(path));
+    let parent = Path::new(&path).parent().map(Path::to_path_buf).unwrap_or_else(|| PathBuf::from(path));
     open::that_detached(parent).map_err(to_string)
+}
+
+#[tauri::command]
+fn take_pending_directory_scope(state: State<'_, SharedState>) -> Result<Option<String>, String> {
+    Ok(state.inner.take_pending_directory_scope())
+}
+
+#[tauri::command]
+fn open_directory_scope(path: String, state: State<'_, SharedState>, app: AppHandle) -> Result<String, String> {
+    let normalized = state.inner.validate_directory_scope(&path).map_err(to_string)?;
+    state.inner.replace_pending_directory_scope(Some(normalized.clone()));
+    state.inner.request_directory_index(normalized.clone(), app.clone());
+    let _ = app.emit(INDEX_UPDATED_EVENT, ());
+    Ok(normalized)
 }
 
 pub fn run() {
     let log_guard = setup_logging().ok();
 
-    let shared_state = SharedState::new().expect("failed to initialize shared state");
-    let watcher_state = shared_state.inner.clone();
+    let launch_scope = parse_directory_scope_arg(env::args().collect());
+    match TcpListener::bind(SINGLE_INSTANCE_ADDR) {
+        Ok(listener) => {
+            let shared_state = SharedState::new(launch_scope.clone()).expect("failed to initialize shared state");
+            let watcher_state = shared_state.inner.clone();
 
-    tauri::Builder::default()
-        .manage(shared_state)
-        .invoke_handler(tauri::generate_handler![
-            load_settings,
-            get_status,
-            search_files,
-            add_index_root,
-            remove_index_root,
-            add_exclude_rule,
-            remove_exclude_rule,
-            rebuild_index,
-            get_default_root,
-            open_file,
-            open_parent
-        ])
-        .setup(move |app| {
-            watcher_state.request_reindex(app.handle().clone());
-            if let Err(error) = spawn_watchers(watcher_state.clone(), app.handle().clone()) {
-                error!(?error, "failed to start watchers");
+            tauri::Builder::default()
+                .manage(shared_state)
+                .invoke_handler(tauri::generate_handler![
+                    load_settings,
+                    get_status,
+                    search_files,
+                    add_index_root,
+                    remove_index_root,
+                    add_exclude_rule,
+                    remove_exclude_rule,
+                    rebuild_index,
+                    get_default_root,
+                    open_file,
+                    open_parent,
+                    take_pending_directory_scope,
+                    open_directory_scope
+                ])
+                .setup(move |app| {
+                    #[cfg(target_os = "windows")]
+                    if let Err(error) = register_windows_context_menu() {
+                        error!(?error, "failed to register explorer context menu");
+                    }
+
+                    start_single_instance_server(listener, watcher_state.clone(), app.handle().clone());
+                    if let Some(scope) = launch_scope.clone() {
+                        watcher_state.replace_pending_directory_scope(Some(scope.clone()));
+                        watcher_state.request_directory_index(scope, app.handle().clone());
+                    }
+                    schedule_startup_reindex(watcher_state.clone(), app.handle().clone(), 1200);
+                    if let Err(error) = spawn_watchers(watcher_state.clone(), app.handle().clone()) {
+                        error!(?error, "failed to start watchers");
+                    }
+                    Ok(())
+                })
+                .run(tauri::generate_context!())
+                .expect("error while running tauri application");
+        }
+        Err(_) => {
+            if let Some(scope) = launch_scope {
+                let _ = forward_directory_scope_to_running_instance(&scope);
             }
-            Ok(())
-        })
-        .run(tauri::generate_context!())
-        .expect("error while running tauri application");
+        }
+    }
 
     drop(log_guard);
 }
@@ -409,12 +479,7 @@ fn scan_dir_entries(root: &Path, root_path: &str, excludes: &[String]) -> Result
     Ok(entries)
 }
 
-fn index_root_streaming(
-    db: &Database,
-    root: &Path,
-    root_path: &str,
-    excludes: &[String],
-) -> Result<()> {
+fn index_root_streaming(db: &Database, root: &Path, root_path: &str, excludes: &[String]) -> Result<()> {
     db.clear_root_files(root_path)?;
 
     let mut entries = Vec::with_capacity(INDEX_BATCH_SIZE);
@@ -457,17 +522,13 @@ fn index_root_streaming(
 
 fn build_entry(path: &Path, root_path: &str) -> Option<IndexEntry> {
     let metadata = fs::metadata(path).ok()?;
-    let modified = metadata
-        .modified()
-        .ok()
-        .map(DateTime::<Utc>::from)
-        .unwrap_or_else(Utc::now);
+    let modified = metadata.modified().ok().map(DateTime::<Utc>::from).unwrap_or_else(Utc::now);
     let file_name = path.file_name()?.to_string_lossy().to_string();
-    let extension = path
-        .extension()
-        .map(|value| value.to_string_lossy().to_lowercase());
+    let extension = path.extension().map(|value| value.to_string_lossy().to_lowercase());
+    let normalized_path = normalize_path(path);
     Some(IndexEntry {
-        path: normalize_path(path),
+        drive: extract_drive(&normalized_path),
+        path: normalized_path,
         root_path: root_path.to_string(),
         file_name_normalized: file_name.to_lowercase(),
         file_name,
@@ -479,7 +540,26 @@ fn build_entry(path: &Path, root_path: &str) -> Option<IndexEntry> {
 }
 
 fn normalize_path(path: &Path) -> String {
-    path.to_string_lossy().replace('\\', "/")
+    sanitize_path(path.to_string_lossy().replace('\\', "/"))
+}
+
+fn sanitize_path(path: String) -> String {
+    path.trim_start_matches("//?/").trim_end_matches('/').to_string()
+}
+
+fn normalize_directory_scope(path: &Path) -> String {
+    let normalized = normalize_path(path);
+    if normalized.len() == 2 && normalized.as_bytes()[1] == b':' {
+        return format!("{normalized}/");
+    }
+    normalized
+}
+
+fn extract_drive(path: &str) -> String {
+    if path.len() >= 2 && path.as_bytes()[1] == b':' {
+        return path[..2].to_string();
+    }
+    "/".to_string()
 }
 
 fn should_skip(path: &str, excludes: &[String]) -> bool {
@@ -572,21 +652,141 @@ fn locate_workspace_root(start: &Path) -> Option<PathBuf> {
     None
 }
 
+fn parse_directory_scope_arg(args: Vec<String>) -> Option<String> {
+    args.windows(2)
+        .find(|pair| pair[0] == DIRECTORY_SCOPE_ARG)
+        .map(|pair| pair[1].clone())
+}
+
+fn forward_directory_scope_to_running_instance(scope: &str) -> Result<()> {
+    let mut stream = TcpStream::connect(SINGLE_INSTANCE_ADDR)?;
+    stream.write_all(scope.as_bytes())?;
+    Ok(())
+}
+
+fn schedule_startup_reindex(state: AppHandleState, app: AppHandle, delay_ms: u64) {
+    thread::spawn(move || {
+        thread::sleep(Duration::from_millis(delay_ms));
+        state.request_reindex(app);
+    });
+}
+
+fn start_single_instance_server(listener: TcpListener, state: AppHandleState, app: AppHandle) {
+    thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else {
+                continue;
+            };
+            let mut buffer = String::new();
+            if stream.read_to_string(&mut buffer).is_err() {
+                continue;
+            }
+            let scope = buffer.trim();
+            if scope.is_empty() {
+                continue;
+            }
+            match state.validate_directory_scope(scope) {
+                Ok(normalized) => {
+                    if let Some(window) = app.get_webview_window("main") {
+                        let _ = window.unminimize();
+                        let _ = window.show();
+                        let _ = window.set_focus();
+                    }
+                    state.replace_pending_directory_scope(Some(normalized.clone()));
+                    let _ = app.emit(DIRECTORY_SCOPE_EVENT, normalized.clone());
+                    state.request_directory_index(normalized.clone(), app.clone());
+                    let _ = app.emit(INDEX_UPDATED_EVENT, ());
+                }
+                Err(error) => {
+                    let _ = state.db.set_last_error(Some(error.to_string()));
+                    let _ = app.emit(DIRECTORY_SCOPE_ERROR_EVENT, error.to_string());
+                }
+            }
+        }
+    });
+}
+
+#[cfg(target_os = "windows")]
+fn register_windows_context_menu() -> Result<()> {
+    use winreg::enums::HKEY_CURRENT_USER;
+    use winreg::RegKey;
+
+    let exe_path = env::current_exe()?;
+    let exe = exe_path.to_string_lossy().to_string();
+    let hkcu = RegKey::predef(HKEY_CURRENT_USER);
+    let classes = hkcu.open_subkey_with_flags("Software\\Classes", winreg::enums::KEY_WRITE)?;
+
+    register_shell_entry(
+        &classes,
+        "Directory\\shell\\FileDog",
+        "Directory\\shell\\FileDog\\command",
+        "Use FileDog to search this folder",
+        &exe,
+        "%1",
+    )?;
+    register_shell_entry(
+        &classes,
+        "Directory\\Background\\shell\\FileDog",
+        "Directory\\Background\\shell\\FileDog\\command",
+        "Use FileDog to search this folder",
+        &exe,
+        "%V",
+    )?;
+    Ok(())
+}
+
+#[cfg(target_os = "windows")]
+fn register_shell_entry(
+    classes: &winreg::RegKey,
+    shell_key: &str,
+    command_key: &str,
+    label: &str,
+    exe: &str,
+    placeholder: &str,
+) -> Result<()> {
+    let (shell, _) = classes.create_subkey(shell_key)?;
+    shell.set_value("", &label)?;
+    shell.set_value("Icon", &exe)?;
+
+    let (command, _) = classes.create_subkey(command_key)?;
+    command.set_value("", &format!("\"{exe}\" {DIRECTORY_SCOPE_ARG} \"{placeholder}\""))?;
+    Ok(())
+}
+
+#[cfg(not(target_os = "windows"))]
+fn register_windows_context_menu() -> Result<()> {
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use std::path::Path;
 
     use super::{
-        default_root, is_under, locate_workspace_root, normalize_path, platform_default_excludes,
-        should_skip,
+        default_root, extract_drive, is_under, locate_workspace_root, normalize_directory_scope,
+        normalize_path, parse_directory_scope_arg, platform_default_excludes, should_skip,
+        DIRECTORY_SCOPE_ARG,
     };
 
     #[test]
     fn normalizes_path_separators() {
-        assert_eq!(
-            normalize_path(Path::new(r"C:\Temp\foo.txt")),
-            "C:/Temp/foo.txt"
-        );
+        assert_eq!(normalize_path(Path::new(r"C:\Temp\foo.txt")), "C:/Temp/foo.txt");
+    }
+
+    #[test]
+    fn extracts_drive_from_windows_path() {
+        assert_eq!(extract_drive("C:/Temp/foo.txt"), "C:");
+    }
+
+    #[test]
+    fn normalizes_directory_scope_without_trailing_slash() {
+        assert_eq!(normalize_directory_scope(Path::new(r"C:\Temp\demo")), "C:/Temp/demo");
+    }
+
+    #[test]
+    fn parses_directory_scope_arg() {
+        let args = vec!["filedog".to_string(), DIRECTORY_SCOPE_ARG.to_string(), "C:/Temp".to_string()];
+        assert_eq!(parse_directory_scope_arg(args).as_deref(), Some("C:/Temp"));
     }
 
     #[test]
