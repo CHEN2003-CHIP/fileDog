@@ -1,16 +1,18 @@
-﻿use std::{
+use std::{
     env, fs,
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicBool, AtomicU64, Ordering},
         Arc,
     },
+    thread,
+    time::Duration,
 };
 
 use anyhow::{anyhow, Result};
 use chrono::{DateTime, Utc};
 use serde::Deserialize;
-use tauri::State;
+use tauri::{AppHandle, Emitter, State};
 use tracing::{error, info};
 use walkdir::WalkDir;
 
@@ -20,34 +22,25 @@ use crate::{
     watcher::spawn_watchers,
 };
 
-/// 应用运行时共享状态。
-///
-/// 说明：
-/// 1. `db` 负责所有持久化访问。
-/// 2. `indexing` 表示当前是否处于全量索引阶段。
-/// 3. `watch_generation` 用于让旧 watcher 自行退出，避免重复监听。
+const INDEX_UPDATED_EVENT: &str = "index-updated";
+const INDEX_BATCH_SIZE: usize = 2_000;
+const INDEX_PAUSE_EVERY: usize = 4_000;
+const INDEX_PAUSE_MS: u64 = 4;
+
 #[derive(Clone)]
 pub struct AppHandleState {
     pub db: Database,
     indexing: Arc<AtomicBool>,
+    pending_reindex: Arc<AtomicBool>,
     watch_generation: Arc<AtomicU64>,
 }
 
 impl AppHandleState {
-    /// 解析项目根目录下的运行时目录。
-    ///
-    /// 约束：所有运行时文件必须保存在项目目录内，因此统一落到
-    /// `<project_root>/.runtime/filedog/`。
     fn project_data_dir() -> Result<PathBuf> {
         let root = resolve_project_root()?;
         Ok(root.join(".runtime").join("filedog"))
     }
 
-    /// 初始化应用共享状态。
-    ///
-    /// 行为：
-    /// 1. 创建项目内运行目录。
-    /// 2. 初始化 SQLite 数据库文件。
     fn new() -> Result<Self> {
         let data_dir = Self::project_data_dir()?;
         fs::create_dir_all(&data_dir)?;
@@ -57,52 +50,45 @@ impl AppHandleState {
         Ok(Self {
             db: database,
             indexing: Arc::new(AtomicBool::new(false)),
+            pending_reindex: Arc::new(AtomicBool::new(false)),
             watch_generation: Arc::new(AtomicU64::new(0)),
         })
     }
 
-    /// 更新全量索引状态。
     fn set_indexing(&self, value: bool) {
         self.indexing.store(value, Ordering::SeqCst);
     }
 
-    /// 读取当前是否处于全量索引状态。
     fn is_indexing(&self) -> bool {
         self.indexing.load(Ordering::SeqCst)
     }
 
-    /// 递增 watcher 代际号。
-    ///
-    /// 旧 watcher 检测到代际号变化后会主动退出，保证同一时间只有最新一批监听生效。
     pub fn advance_watch_generation(&self) -> u64 {
         self.watch_generation.fetch_add(1, Ordering::SeqCst) + 1
     }
 
-    /// 获取当前 watcher 代际号。
     pub fn current_watch_generation(&self) -> u64 {
         self.watch_generation.load(Ordering::SeqCst)
     }
 
-    /// 获取全部索引根目录。
     fn roots(&self) -> Result<Vec<String>> {
         self.db.list_roots()
     }
 
-    /// 获取全部排除规则。
     fn excludes(&self) -> Result<Vec<String>> {
         self.db.list_excludes()
     }
 
-    /// 将路径统一转换为 `/` 分隔格式，避免跨平台分隔符差异影响索引与匹配。
+    pub fn should_ignore_path(&self, path: &Path) -> Result<bool> {
+        let normalized = self.normalize_path(path);
+        let excludes = self.effective_excludes()?;
+        Ok(should_skip(&normalized, &excludes))
+    }
+
     pub fn normalize_path(&self, path: &Path) -> String {
         normalize_path(path)
     }
 
-    /// 同步单个路径到索引库。
-    ///
-    /// 适用场景：
-    /// 1. watcher 收到文件创建或修改事件。
-    /// 2. 目录被整体修改，需要重新扫描该目录树。
     pub fn sync_single_path(&self, path: PathBuf) -> Result<()> {
         let normalized = self.normalize_path(&path);
         let roots = self.roots()?;
@@ -113,7 +99,9 @@ impl AppHandleState {
             return Ok(());
         }
 
-        let root = roots.into_iter().find(|candidate| is_under(&normalized, candidate));
+        let root = roots
+            .into_iter()
+            .find(|candidate| is_under(&normalized, candidate));
         if let Some(root_path) = root {
             if !path.exists() {
                 self.db.remove_path(&normalized)?;
@@ -130,38 +118,36 @@ impl AppHandleState {
         Ok(())
     }
 
-    /// 合并用户排除规则与内置排除规则。
     fn effective_excludes(&self) -> Result<Vec<String>> {
         let mut excludes = self.excludes()?;
         excludes.extend(DEFAULT_EXCLUDES.iter().map(|value| value.to_string()));
+        excludes.extend(platform_default_excludes());
         Ok(excludes)
     }
 
-    /// 对全部索引根目录执行全量重建。
-    ///
-    /// 说明：
-    /// 1. 这是最稳定的索引基线能力。
-    /// 2. 添加根目录、修改排除规则、执行重建时都会调用该流程。
-    fn index_all_roots(&self) -> Result<()> {
-        self.set_indexing(true);
+    fn index_all_roots_sync(&self) -> Result<()> {
         self.db.set_last_error(None)?;
 
-        let result = (|| -> Result<()> {
-            let roots = self.roots()?;
-            let excludes = self.effective_excludes()?;
-            for root in roots {
-                let path = PathBuf::from(&root);
-                if !path.exists() {
-                    continue;
-                }
-                let entries = scan_dir_entries(&path, &root, &excludes)?;
-                self.db.replace_all_files_for_root(&root, &entries)?;
-                info!(root, count = entries.len(), "indexed root");
+        let roots = self.roots()?;
+        let excludes = self.effective_excludes()?;
+        for root in roots {
+            let path = PathBuf::from(&root);
+            if !path.exists() {
+                continue;
             }
-            Ok(())
-        })();
+            index_root_streaming(&self.db, &path, &root, &excludes)?;
+        }
+        Ok(())
+    }
+
+    fn run_index_cycle(&self, app: &AppHandle) -> Result<()> {
+        self.set_indexing(true);
+        let _ = app.emit(INDEX_UPDATED_EVENT, ());
+
+        let result = self.index_all_roots_sync();
 
         self.set_indexing(false);
+        let _ = app.emit(INDEX_UPDATED_EVENT, ());
 
         if let Err(error) = result {
             self.db.set_last_error(Some(error.to_string()))?;
@@ -170,15 +156,46 @@ impl AppHandleState {
 
         Ok(())
     }
+
+    fn request_reindex(&self, app: AppHandle) {
+        if self.is_indexing() {
+            self.pending_reindex.store(true, Ordering::SeqCst);
+            return;
+        }
+
+        let worker_state = self.clone();
+        thread::spawn(move || {
+            if worker_state
+                .indexing
+                .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+                .is_err()
+            {
+                worker_state.pending_reindex.store(true, Ordering::SeqCst);
+                return;
+            }
+
+            loop {
+                worker_state.pending_reindex.store(false, Ordering::SeqCst);
+                let result = worker_state.run_index_cycle(&app);
+                if let Err(error) = result {
+                    error!(?error, "indexing failed");
+                }
+                if !worker_state.pending_reindex.swap(false, Ordering::SeqCst) {
+                    break;
+                }
+            }
+
+            worker_state.set_indexing(false);
+            let _ = app.emit(INDEX_UPDATED_EVENT, ());
+        });
+    }
 }
 
-/// Tauri 全局状态包装类型。
 pub struct SharedState {
     inner: AppHandleState,
 }
 
 impl SharedState {
-    /// 创建全局状态对象。
     fn new() -> Result<Self> {
         Ok(Self {
             inner: AppHandleState::new()?,
@@ -186,7 +203,6 @@ impl SharedState {
     }
 }
 
-/// 前端搜索命令的入参结构。
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct SearchCommandRequest {
@@ -196,7 +212,6 @@ struct SearchCommandRequest {
     limit: Option<u32>,
 }
 
-/// 读取当前设置快照。
 #[tauri::command]
 fn load_settings(state: State<'_, SharedState>) -> Result<SettingsSnapshot, String> {
     state
@@ -206,84 +221,126 @@ fn load_settings(state: State<'_, SharedState>) -> Result<SettingsSnapshot, Stri
         .map_err(to_string)
 }
 
-/// 读取索引状态。
 #[tauri::command]
 fn get_status(state: State<'_, SharedState>) -> Result<IndexStatus, String> {
-    state.inner.db.get_status(state.inner.is_indexing()).map_err(to_string)
+    state
+        .inner
+        .db
+        .get_status(state.inner.is_indexing())
+        .map_err(to_string)
 }
 
-/// 执行文件搜索。
 #[tauri::command]
-fn search_files(payload: SearchCommandRequest, state: State<'_, SharedState>) -> Result<Vec<SearchResult>, String> {
+fn search_files(
+    payload: SearchCommandRequest,
+    state: State<'_, SharedState>,
+) -> Result<Vec<SearchResult>, String> {
     state
         .inner
         .db
         .search(&SearchRequest {
             query: payload.query,
-            extension: payload.extension.map(|value| value.trim_start_matches('.').to_lowercase()),
+            extension: payload
+                .extension
+                .map(|value| value.trim_start_matches('.').to_lowercase()),
             root_path: payload.root_path,
             limit: payload.limit,
         })
         .map_err(to_string)
 }
 
-/// 新增索引根目录，并立即执行一次全量索引和 watcher 重挂载。
 #[tauri::command]
-fn add_index_root(path: String, state: State<'_, SharedState>) -> Result<(), String> {
+fn add_index_root(
+    path: String,
+    state: State<'_, SharedState>,
+    app: AppHandle,
+) -> Result<(), String> {
     let normalized = normalize_path(Path::new(&path));
     state.inner.db.add_root(&normalized).map_err(to_string)?;
-    state.inner.index_all_roots().map_err(to_string)?;
-    spawn_watchers(state.inner.clone()).map_err(to_string)
+    spawn_watchers(state.inner.clone(), app.clone()).map_err(to_string)?;
+    state.inner.request_reindex(app.clone());
+    let _ = app.emit(INDEX_UPDATED_EVENT, ());
+    Ok(())
 }
 
-/// 删除索引根目录，并同步移除该根目录下的已索引记录。
 #[tauri::command]
-fn remove_index_root(path: String, state: State<'_, SharedState>) -> Result<(), String> {
+fn remove_index_root(
+    path: String,
+    state: State<'_, SharedState>,
+    app: AppHandle,
+) -> Result<(), String> {
     let normalized = normalize_path(Path::new(&path));
     state.inner.db.remove_root(&normalized).map_err(to_string)?;
-    spawn_watchers(state.inner.clone()).map_err(to_string)
+    spawn_watchers(state.inner.clone(), app.clone()).map_err(to_string)?;
+    state.inner.request_reindex(app.clone());
+    let _ = app.emit(INDEX_UPDATED_EVENT, ());
+    Ok(())
 }
 
-/// 新增排除规则，并触发全量重建保证结果一致。
 #[tauri::command]
-fn add_exclude_rule(path: String, state: State<'_, SharedState>) -> Result<(), String> {
+fn add_exclude_rule(
+    path: String,
+    state: State<'_, SharedState>,
+    app: AppHandle,
+) -> Result<(), String> {
     let normalized = normalize_path(Path::new(&path));
-    state.inner.db.add_exclude_rule(&normalized).map_err(to_string)?;
-    state.inner.index_all_roots().map_err(to_string)?;
-    spawn_watchers(state.inner.clone()).map_err(to_string)
+    state
+        .inner
+        .db
+        .add_exclude_rule(&normalized)
+        .map_err(to_string)?;
+    spawn_watchers(state.inner.clone(), app.clone()).map_err(to_string)?;
+    state.inner.request_reindex(app.clone());
+    let _ = app.emit(INDEX_UPDATED_EVENT, ());
+    Ok(())
 }
 
-/// 删除排除规则，并触发全量重建恢复被排除的目录内容。
 #[tauri::command]
-fn remove_exclude_rule(path: String, state: State<'_, SharedState>) -> Result<(), String> {
+fn remove_exclude_rule(
+    path: String,
+    state: State<'_, SharedState>,
+    app: AppHandle,
+) -> Result<(), String> {
     let normalized = normalize_path(Path::new(&path));
-    state.inner.db.remove_exclude_rule(&normalized).map_err(to_string)?;
-    state.inner.index_all_roots().map_err(to_string)?;
-    spawn_watchers(state.inner.clone()).map_err(to_string)
+    state
+        .inner
+        .db
+        .remove_exclude_rule(&normalized)
+        .map_err(to_string)?;
+    spawn_watchers(state.inner.clone(), app.clone()).map_err(to_string)?;
+    state.inner.request_reindex(app.clone());
+    let _ = app.emit(INDEX_UPDATED_EVENT, ());
+    Ok(())
 }
 
-/// 重建整个索引库。
 #[tauri::command]
-fn rebuild_index(state: State<'_, SharedState>) -> Result<(), String> {
+fn rebuild_index(state: State<'_, SharedState>, app: AppHandle) -> Result<(), String> {
     state.inner.db.clear_files().map_err(to_string)?;
-    state.inner.index_all_roots().map_err(to_string)?;
-    spawn_watchers(state.inner.clone()).map_err(to_string)
+    spawn_watchers(state.inner.clone(), app.clone()).map_err(to_string)?;
+    state.inner.request_reindex(app.clone());
+    let _ = app.emit(INDEX_UPDATED_EVENT, ());
+    Ok(())
 }
 
-/// 用系统默认程序打开文件。
+#[tauri::command]
+fn get_default_root() -> Result<String, String> {
+    default_root().map_err(to_string)
+}
+
 #[tauri::command]
 fn open_file(path: String) -> Result<(), String> {
     open::that_detached(path).map_err(to_string)
 }
 
-/// 打开文件所在目录。
 #[tauri::command]
 fn open_parent(path: String) -> Result<(), String> {
-    let parent = Path::new(&path).parent().map(Path::to_path_buf).unwrap_or_else(|| PathBuf::from(path));
+    let parent = Path::new(&path)
+        .parent()
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| PathBuf::from(path));
     open::that_detached(parent).map_err(to_string)
 }
 
-/// 应用启动入口。
 pub fn run() {
     let log_guard = setup_logging().ok();
 
@@ -301,14 +358,13 @@ pub fn run() {
             add_exclude_rule,
             remove_exclude_rule,
             rebuild_index,
+            get_default_root,
             open_file,
             open_parent
         ])
-        .setup(move |_app| {
-            if let Err(error) = watcher_state.index_all_roots() {
-                error!(?error, "initial indexing failed");
-            }
-            if let Err(error) = spawn_watchers(watcher_state.clone()) {
+        .setup(move |app| {
+            watcher_state.request_reindex(app.handle().clone());
+            if let Err(error) = spawn_watchers(watcher_state.clone(), app.handle().clone()) {
                 error!(?error, "failed to start watchers");
             }
             Ok(())
@@ -319,9 +375,6 @@ pub fn run() {
     drop(log_guard);
 }
 
-/// 初始化日志系统。
-///
-/// 约束：日志文件固定写入项目目录 `.runtime/filedog/logs/`。
 fn setup_logging() -> Result<tracing_appender::non_blocking::WorkerGuard> {
     let data_dir = AppHandleState::project_data_dir()?;
     fs::create_dir_all(data_dir.join("logs"))?;
@@ -336,7 +389,6 @@ fn setup_logging() -> Result<tracing_appender::non_blocking::WorkerGuard> {
     Ok(guard)
 }
 
-/// 扫描指定根目录下的全部可索引条目。
 fn scan_dir_entries(root: &Path, root_path: &str, excludes: &[String]) -> Result<Vec<IndexEntry>> {
     let mut entries = Vec::new();
     for item in WalkDir::new(root)
@@ -357,12 +409,63 @@ fn scan_dir_entries(root: &Path, root_path: &str, excludes: &[String]) -> Result
     Ok(entries)
 }
 
-/// 将文件系统路径转换为可写入数据库的索引记录。
+fn index_root_streaming(
+    db: &Database,
+    root: &Path,
+    root_path: &str,
+    excludes: &[String],
+) -> Result<()> {
+    db.clear_root_files(root_path)?;
+
+    let mut entries = Vec::with_capacity(INDEX_BATCH_SIZE);
+    let mut processed = 0usize;
+
+    for item in WalkDir::new(root)
+        .into_iter()
+        .filter_entry(|entry| !should_skip(&normalize_path(entry.path()), excludes))
+    {
+        let entry = match item {
+            Ok(value) => value,
+            Err(error) => {
+                error!(?error, "failed to read entry");
+                continue;
+            }
+        };
+
+        if let Some(index_entry) = build_entry(entry.path(), root_path) {
+            entries.push(index_entry);
+            processed += 1;
+        }
+
+        if entries.len() >= INDEX_BATCH_SIZE {
+            db.upsert_entries(&entries)?;
+            entries.clear();
+        }
+
+        if processed > 0 && processed % INDEX_PAUSE_EVERY == 0 {
+            thread::sleep(Duration::from_millis(INDEX_PAUSE_MS));
+        }
+    }
+
+    if !entries.is_empty() {
+        db.upsert_entries(&entries)?;
+    }
+
+    info!(root = root_path, count = processed, "indexed root");
+    Ok(())
+}
+
 fn build_entry(path: &Path, root_path: &str) -> Option<IndexEntry> {
     let metadata = fs::metadata(path).ok()?;
-    let modified = metadata.modified().ok().map(DateTime::<Utc>::from).unwrap_or_else(Utc::now);
+    let modified = metadata
+        .modified()
+        .ok()
+        .map(DateTime::<Utc>::from)
+        .unwrap_or_else(Utc::now);
     let file_name = path.file_name()?.to_string_lossy().to_string();
-    let extension = path.extension().map(|value| value.to_string_lossy().to_lowercase());
+    let extension = path
+        .extension()
+        .map(|value| value.to_string_lossy().to_lowercase());
     Some(IndexEntry {
         path: normalize_path(path),
         root_path: root_path.to_string(),
@@ -375,12 +478,10 @@ fn build_entry(path: &Path, root_path: &str) -> Option<IndexEntry> {
     })
 }
 
-/// 统一路径分隔符，确保数据库中的路径格式稳定。
 fn normalize_path(path: &Path) -> String {
     path.to_string_lossy().replace('\\', "/")
 }
 
-/// 判断路径是否命中排除规则。
 fn should_skip(path: &str, excludes: &[String]) -> bool {
     excludes.iter().any(|rule| {
         let normalized_rule = rule.replace('\\', "/");
@@ -391,22 +492,50 @@ fn should_skip(path: &str, excludes: &[String]) -> bool {
     })
 }
 
-/// 判断路径是否位于某个索引根目录下。
 fn is_under(path: &str, root: &str) -> bool {
     path == root || path.starts_with(&format!("{root}/"))
 }
 
-/// 将错误统一转换为前端可展示的字符串。
 fn to_string(error: impl std::fmt::Display) -> String {
     error.to_string()
 }
 
-/// 解析项目根目录。
-///
-/// 搜索顺序：
-/// 1. 当前工作目录。
-/// 2. 当前可执行文件所在目录。
-/// 3. 编译时工作区目录。
+fn default_root() -> Result<String> {
+    if cfg!(target_os = "windows") {
+        if let Ok(system_drive) = env::var("SystemDrive") {
+            return Ok(format!("{}/", system_drive.replace('\\', "/")));
+        }
+    }
+
+    let current_dir = env::current_dir().map_err(|error| anyhow!(error.to_string()))?;
+    let current = normalize_path(&current_dir);
+    if current.len() >= 2 && current.as_bytes()[1] == b':' {
+        return Ok(format!("{}/", &current[..2]));
+    }
+
+    Ok("/".to_string())
+}
+
+fn platform_default_excludes() -> Vec<String> {
+    if cfg!(target_os = "windows") {
+        return [
+            "$Recycle.Bin",
+            "System Volume Information",
+            "Windows",
+            "Program Files",
+            "Program Files (x86)",
+            "ProgramData",
+            "Recovery",
+            "PerfLogs",
+        ]
+        .into_iter()
+        .map(str::to_string)
+        .collect();
+    }
+
+    Vec::new()
+}
+
 fn resolve_project_root() -> Result<PathBuf> {
     if let Ok(current_dir) = env::current_dir() {
         if let Some(root) = locate_workspace_root(&current_dir) {
@@ -430,7 +559,6 @@ fn resolve_project_root() -> Result<PathBuf> {
     Err(anyhow!("failed to resolve project root"))
 }
 
-/// 自底向上寻找工作区根目录。
 fn locate_workspace_root(start: &Path) -> Option<PathBuf> {
     let mut current = Some(start);
     while let Some(path) = current {
@@ -448,11 +576,17 @@ fn locate_workspace_root(start: &Path) -> Option<PathBuf> {
 mod tests {
     use std::path::Path;
 
-    use super::{is_under, locate_workspace_root, normalize_path, should_skip};
+    use super::{
+        default_root, is_under, locate_workspace_root, normalize_path, platform_default_excludes,
+        should_skip,
+    };
 
     #[test]
     fn normalizes_path_separators() {
-        assert_eq!(normalize_path(Path::new(r"C:\Temp\foo.txt")), "C:/Temp/foo.txt");
+        assert_eq!(
+            normalize_path(Path::new(r"C:\Temp\foo.txt")),
+            "C:/Temp/foo.txt"
+        );
     }
 
     #[test]
@@ -475,7 +609,19 @@ mod tests {
         let root = locate_workspace_root(&start);
         assert!(root.is_some());
     }
+
+    #[test]
+    fn builds_default_root() {
+        let root = default_root().unwrap();
+        assert!(!root.is_empty());
+    }
+
+    #[test]
+    fn includes_windows_heavy_dirs_in_platform_excludes() {
+        if cfg!(target_os = "windows") {
+            let excludes = platform_default_excludes();
+            assert!(excludes.iter().any(|value| value == "Windows"));
+            assert!(excludes.iter().any(|value| value == "Program Files"));
+        }
+    }
 }
-
-
-

@@ -14,9 +14,14 @@
       {
         "label": "main",
         "title": "FileDog",
-        "width": 1320,
-        "height": 920,
-        "resizable": true
+        "width": 720,
+        "height": 560,
+        "minWidth": 720,
+        "minHeight": 560,
+        "resizable": false,
+        "maximizable": false,
+        "fullscreen": false,
+        "center": true
       }
     ],
     "security": {

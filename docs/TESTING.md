@@ -4,23 +4,23 @@
 - 自动测试：适合每次改代码后执行
 - 手动测试：适合发布前逐项验收
 
-本文尽量按“不会 Rust 也能照着做”的方式写。
+本文尽量按“不会 Rust 也能照着做”的方式写，命令默认按 Windows cmd（命令提示符）可直接执行来编写。
 
 ---
 
 ## 1. 测试前准备
 
 ### 1.1 打开项目目录
-在 PowerShell 中进入项目根目录：
+在 Windows cmd（命令提示符）中进入项目根目录：
 
-```powershell
+```cmd
 cd "E:\Pycharm Project\FileDog"
 ```
 
 ### 1.2 确认依赖已经安装
 首次测试前执行：
 
-```powershell
+```cmd
 npm install
 ```
 
@@ -46,7 +46,7 @@ npm install
 ### 2.1 Rust 单元测试
 在项目根目录执行：
 
-```powershell
+```cmd
 cd "E:\Pycharm Project\FileDog\src-tauri"
 cargo test
 ```
@@ -66,7 +66,7 @@ cargo test
 ### 2.2 Rust 编译检查
 仍在 `src-tauri` 目录执行：
 
-```powershell
+```cmd
 cargo check
 ```
 
@@ -81,7 +81,7 @@ cargo check
 ### 2.3 前端构建测试
 回到项目根目录执行：
 
-```powershell
+```cmd
 cd "E:\Pycharm Project\FileDog"
 npm run build
 ```
@@ -94,7 +94,7 @@ npm run build
 ### 2.4 桌面应用完整构建测试
 在项目根目录执行：
 
-```powershell
+```cmd
 npm run tauri:build
 ```
 
@@ -111,7 +111,7 @@ npm run tauri:build
 ### 2.5 自动测试推荐执行顺序
 如果你只想按顺序复制执行，直接用下面这一组：
 
-```powershell
+```cmd
 cd "E:\Pycharm Project\FileDog\src-tauri"
 cargo test
 cargo check
@@ -129,7 +129,7 @@ npm run tauri:build
 ### 3.1 启动应用
 在项目根目录执行：
 
-```powershell
+```cmd
 npm run tauri:dev
 ```
 
@@ -324,15 +324,15 @@ E:\this-folder-does-not-exist
 ### 5.1 `cargo` 命令找不到
 说明 Rust 没有加入环境变量。
 
-可先执行：
+如果你是在 Windows cmd（命令提示符）里测试，请先执行：
 
-```powershell
-$env:PATH="$env:USERPROFILE\.cargo\bin;$env:PATH"
+```cmd
+set PATH=%USERPROFILE%\.cargo\bin;%PATH%
 ```
 
 然后再执行：
 
-```powershell
+```cmd
 cargo test
 ```
 
@@ -357,4 +357,6 @@ cargo test
 - `E:\Pycharm Project\FileDog\.runtime\filedog\logs\`
 
 如果你在别的目录看到 FileDog 的数据库或日志，需要回退并检查运行目录解析逻辑。
+
+
 

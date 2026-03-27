@@ -1,4 +1,4 @@
-﻿/// 将查询文本做统一归一化，保证搜索逻辑不受大小写和路径分隔符差异影响。
+/// 将查询文本做统一归一化，保证搜索逻辑不受大小写和路径分隔符差异影响。
 pub fn normalize_query(input: &str) -> String {
     input.trim().to_lowercase().replace('\\', "/")
 }
@@ -10,7 +10,12 @@ pub fn normalize_query(input: &str) -> String {
 /// 2. 连续子串命中次之。
 /// 3. 模糊命中再次之。
 /// 4. 最后叠加修改时间作为弱排序因子。
-pub fn score_match(file_name: &str, normalized_file_name: &str, query: &str, modified_at: i64) -> Option<i64> {
+pub fn score_match(
+    file_name: &str,
+    normalized_file_name: &str,
+    query: &str,
+    modified_at: i64,
+) -> Option<i64> {
     if query.is_empty() {
         return Some(modified_at);
     }
@@ -73,4 +78,3 @@ mod tests {
         assert!(score_match("readme.md", "readme.md", "rdm", 100).is_some());
     }
 }
-

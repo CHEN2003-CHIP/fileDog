@@ -1,4 +1,4 @@
-import { create } from "zustand";
+﻿import { create } from "zustand";
 import { api } from "../lib/tauri";
 import type { IndexStatus, SearchFilters, SearchResult, SettingsSnapshot } from "../types";
 
@@ -7,16 +7,14 @@ type AppState = {
   results: SearchResult[];
   loading: boolean;
   statusLoading: boolean;
+  hasSearched: boolean;
   error: string | null;
   filters: SearchFilters;
-  view: "search" | "settings";
   initialize: () => Promise<void>;
-  setView: (view: "search" | "settings") => void;
   setQuery: (query: string) => void;
-  setExtensionFilter: (extension?: string) => void;
-  setRootFilter: (rootPath?: string) => void;
   search: () => Promise<void>;
   refreshStatus: () => Promise<IndexStatus | undefined>;
+  clearResults: () => void;
 };
 
 const DEFAULT_FILTERS: SearchFilters = {
@@ -31,32 +29,37 @@ export const useAppStore = create<AppState>((set, get) => ({
   results: [],
   loading: false,
   statusLoading: false,
+  hasSearched: false,
   error: null,
   filters: DEFAULT_FILTERS,
-  view: "search",
   initialize: async () => {
     try {
       const settings = await api.loadSettings();
       set({ settings, error: null });
-      await get().search();
     } catch (error) {
       set({ error: error instanceof Error ? error.message : String(error) });
     }
   },
-  setView: (view) => set({ view }),
-  setQuery: (query) => set((state) => ({ filters: { ...state.filters, query } })),
-  setExtensionFilter: (extension) =>
-    set((state) => ({ filters: { ...state.filters, extension: extension || undefined } })),
-  setRootFilter: (rootPath) =>
-    set((state) => ({ filters: { ...state.filters, rootPath: rootPath || undefined } })),
+  setQuery: (query) =>
+    set((state) => ({
+      filters: { ...state.filters, query },
+      error: null,
+      ...(query.trim() ? {} : { results: [], hasSearched: false })
+    })),
   search: async () => {
+    const query = get().filters.query.trim();
+    if (!query) {
+      set({ results: [], hasSearched: false, error: null, loading: false });
+      return;
+    }
+
     set({ loading: true, error: null });
     try {
-      const results = await api.searchFiles(get().filters);
-      set({ results, loading: false });
+      const results = await api.searchFiles({ ...get().filters, query });
+      set({ results, loading: false, hasSearched: true });
       await get().refreshStatus();
     } catch (error) {
-      set({ loading: false, error: error instanceof Error ? error.message : String(error) });
+      set({ loading: false, hasSearched: true, error: error instanceof Error ? error.message : String(error) });
     }
   },
   refreshStatus: async () => {
@@ -73,5 +76,6 @@ export const useAppStore = create<AppState>((set, get) => ({
       set({ statusLoading: false, error: error instanceof Error ? error.message : String(error) });
       return undefined;
     }
-  }
+  },
+  clearResults: () => set({ results: [], hasSearched: false, error: null })
 }));

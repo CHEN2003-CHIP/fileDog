@@ -1,4 +1,4 @@
-﻿use chrono::{DateTime, Utc};
+use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
 /// 搜索结果模型。
@@ -59,4 +59,3 @@ pub struct IndexEntry {
     pub modified_at: DateTime<Utc>,
     pub is_dir: bool,
 }
-

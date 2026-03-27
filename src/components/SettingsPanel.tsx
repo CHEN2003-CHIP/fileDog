@@ -1,14 +1,32 @@
-import { FormEvent, useState } from "react";
+﻿import { FormEvent, useEffect, useState } from "react";
 import { api } from "../lib/tauri";
 import { useAppStore } from "../store/useAppStore";
 
-export function SettingsPanel() {
+type SettingsPanelProps = {
+  open: boolean;
+  onClose: () => void;
+};
+
+export function SettingsPanel({ open, onClose }: SettingsPanelProps) {
   const [rootInput, setRootInput] = useState("");
-  const [excludeInput, setExcludeInput] = useState("");
-  const { settings, initialize } = useAppStore((state) => ({
-    settings: state.settings,
-    initialize: state.initialize
-  }));
+  const settings = useAppStore((state) => state.settings);
+  const initialize = useAppStore((state) => state.initialize);
+
+  useEffect(() => {
+    if (!open || !settings || settings.roots.length > 0 || rootInput) {
+      return;
+    }
+
+    void api.getDefaultRoot().then((root) => {
+      if (root) {
+        setRootInput(root);
+      }
+    });
+  }, [open, settings, rootInput]);
+
+  if (!open || !settings) {
+    return null;
+  }
 
   const handleRootSubmit = async (event: FormEvent) => {
     event.preventDefault();
@@ -18,97 +36,50 @@ export function SettingsPanel() {
     await initialize();
   };
 
-  const handleExcludeSubmit = async (event: FormEvent) => {
-    event.preventDefault();
-    if (!excludeInput.trim()) return;
-    await api.addExcludeRule(excludeInput.trim());
-    setExcludeInput("");
-    await initialize();
-  };
-
-  if (!settings) return null;
-
   return (
-    <div className="grid gap-6">
-      <section className="grid gap-4 rounded-3xl border border-line bg-white p-5 shadow-panel">
-        <div>
-          <h2 className="text-lg font-semibold text-ink">Indexed roots</h2>
-          <p className="text-sm text-slate-500">Only manually added directories are indexed in v0.1.</p>
+    <div className="settings-overlay" onClick={onClose}>
+      <div className="settings-modal" onClick={(event) => event.stopPropagation()}>
+        <div className="settings-header">
+          <div>
+            <div className="settings-title">Roots</div>
+            <div className="settings-subtitle">Choose which directories FileDog can search.</div>
+          </div>
+          <button className="settings-close" onClick={onClose}>
+            Close
+          </button>
         </div>
-        <form className="flex gap-3" onSubmit={handleRootSubmit}>
+
+        <form className="settings-form" onSubmit={handleRootSubmit}>
           <input
             value={rootInput}
             onChange={(event) => setRootInput(event.target.value)}
-            placeholder="E:\\Projects"
-            className="w-full rounded-2xl border border-line bg-mist px-4 py-3 outline-none"
+            placeholder="C:/"
+            className="settings-input"
           />
-          <button className="rounded-2xl bg-accent px-4 py-3 font-semibold text-white">Add</button>
+          <button className="settings-add">Add</button>
         </form>
-        <ul className="grid gap-2">
-          {settings.roots.map((root) => (
-            <li key={root} className="flex items-center justify-between rounded-2xl border border-line px-4 py-3">
-              <span className="truncate text-sm text-ink">{root}</span>
-              <button
-                className="text-sm font-semibold text-danger"
-                onClick={async () => {
-                  await api.removeIndexRoot(root);
-                  await initialize();
-                }}
-              >
-                Remove
-              </button>
-            </li>
-          ))}
-        </ul>
-      </section>
 
-      <section className="grid gap-4 rounded-3xl border border-line bg-white p-5 shadow-panel">
-        <div>
-          <h2 className="text-lg font-semibold text-ink">Exclude rules</h2>
-          <p className="text-sm text-slate-500">FileDog also ignores `node_modules`, `.git`, `dist`, `target` by default.</p>
+        <div className="settings-list">
+          {settings.roots.length === 0 ? (
+            <div className="settings-empty">No roots configured yet.</div>
+          ) : (
+            settings.roots.map((root) => (
+              <div key={root} className="settings-row">
+                <span>{root}</span>
+                <button
+                  className="settings-remove"
+                  onClick={async () => {
+                    await api.removeIndexRoot(root);
+                    await initialize();
+                  }}
+                >
+                  Remove
+                </button>
+              </div>
+            ))
+          )}
         </div>
-        <form className="flex gap-3" onSubmit={handleExcludeSubmit}>
-          <input
-            value={excludeInput}
-            onChange={(event) => setExcludeInput(event.target.value)}
-            placeholder="E:\\Projects\\legacy\\vendor"
-            className="w-full rounded-2xl border border-line bg-mist px-4 py-3 outline-none"
-          />
-          <button className="rounded-2xl bg-accent px-4 py-3 font-semibold text-white">Add</button>
-        </form>
-        <ul className="grid gap-2">
-          {settings.excludes.map((path) => (
-            <li key={path} className="flex items-center justify-between rounded-2xl border border-line px-4 py-3">
-              <span className="truncate text-sm text-ink">{path}</span>
-              <button
-                className="text-sm font-semibold text-danger"
-                onClick={async () => {
-                  await api.removeExcludeRule(path);
-                  await initialize();
-                }}
-              >
-                Remove
-              </button>
-            </li>
-          ))}
-        </ul>
-      </section>
-
-      <section className="grid gap-4 rounded-3xl border border-line bg-white p-5 shadow-panel">
-        <div>
-          <h2 className="text-lg font-semibold text-ink">Recovery</h2>
-          <p className="text-sm text-slate-500">Use this when the index looks stale or corrupted.</p>
-        </div>
-        <button
-          className="w-fit rounded-2xl border border-line px-4 py-3 font-semibold text-ink"
-          onClick={async () => {
-            await api.rebuildIndex();
-            await initialize();
-          }}
-        >
-          Rebuild index
-        </button>
-      </section>
+      </div>
     </div>
   );
 }

@@ -1,13 +1,15 @@
-import { FormEvent } from "react";
+﻿import { FormEvent } from "react";
 import { useAppStore } from "../store/useAppStore";
 
-export function SearchBar() {
-  const { filters, loading, setQuery, search } = useAppStore((state) => ({
-    filters: state.filters,
-    loading: state.loading,
-    setQuery: state.setQuery,
-    search: state.search
-  }));
+type SearchBarProps = {
+  onOpenSettings: () => void;
+};
+
+export function SearchBar({ onOpenSettings }: SearchBarProps) {
+  const filters = useAppStore((state) => state.filters);
+  const loading = useAppStore((state) => state.loading);
+  const setQuery = useAppStore((state) => state.setQuery);
+  const search = useAppStore((state) => state.search);
 
   const handleSubmit = async (event: FormEvent) => {
     event.preventDefault();
@@ -15,20 +17,24 @@ export function SearchBar() {
   };
 
   return (
-    <form className="rounded-3xl border border-line bg-white p-3 shadow-panel" onSubmit={handleSubmit}>
-      <div className="flex items-center gap-3">
+    <form className="mx-auto flex w-full max-w-5xl items-center gap-4" onSubmit={handleSubmit}>
+      <button
+        type="button"
+        onClick={onOpenSettings}
+        className="search-icon-button shrink-0"
+        title="Settings"
+      >
+        Root
+      </button>
+      <div className="search-shell flex-1">
         <input
-          className="w-full bg-transparent px-4 py-4 text-lg outline-none placeholder:text-slate-400"
+          className="search-input"
           value={filters.query}
           onChange={(event) => setQuery(event.target.value)}
-          placeholder="Search file names..."
+          placeholder="Search file name or suffix"
         />
-        <button
-          type="submit"
-          disabled={loading}
-          className="rounded-2xl bg-accent px-5 py-3 text-sm font-semibold text-white transition hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-60"
-        >
-          {loading ? "Searching..." : "Search"}
+        <button type="submit" disabled={loading} className="search-submit">
+          {loading ? "..." : "Search"}
         </button>
       </div>
     </form>
